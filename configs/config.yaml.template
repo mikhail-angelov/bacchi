@@ -17,6 +17,7 @@ backups:
   - name: "web-app"
     folders:
       - "/var/www/html"
+    # sqlite: ["/var/www/html/app.db"]
     exclude:
       - "node_modules"
 
@@ -25,6 +26,7 @@ encryption:
   passphrase: "YOUR_SECRET_PASSPHRASE"
 
 retention:
+  enabled: true
   daily: 10
   monthly: 1
 
@@ -43,4 +45,4 @@ email:
   username: "YOUR_SMTP_USERNAME"
   password: "YOUR_SMTP_PASSWORD"
 
-schedule: "0 0 * * *" # Daily at midnight
+schedule: "0 1 * * *" # Daily at 01:00 UTC

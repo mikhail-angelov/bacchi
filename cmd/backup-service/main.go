@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 
-	"strings"
 	"time"
 
 	"github.com/mikhail-angelov/backup-service/internal/backup"
@@ -114,46 +113,36 @@ func restoreCmd() *cobra.Command {
 				log.Fatalf("failed to list backups: %v", err)
 			}
 
-			name, targetTs := getBackupNameAndTimestamp(key)
-			if name == "" || targetTs == "" {
-				log.Fatalf("failed to parse backup key: %s", key)
+			target, ok := retention.Parse(key)
+			if !ok {
+				log.Fatalf("invalid backup key: %s", key)
 			}
-
 			var chain []string
-			var lastFull string
-			for _, b := range allBackups {
-				bName, bTs := getBackupNameAndTimestamp(b)
-				if bName != name || bTs > targetTs {
-					continue
+			for _, file := range retention.Archives(allBackups, cfg.S3.Prefix, target.Name) {
+				if file.Full {
+					chain = nil
 				}
-				if strings.Contains(b, ".full.") {
-					lastFull = b
-					chain = []string{b} // Start new chain from this full backup
-				} else if lastFull != "" {
-					chain = append(chain, b)
+				if file.Full || len(chain) > 0 {
+					chain = append(chain, file.Key)
 				}
-			}
-
-			if len(chain) == 0 {
-				log.Fatalf("could not find a valid backup chain for %s", key)
-			}
-
-			// Ensure the chain ends at target key (handles cases where later backups exist)
-			finalChain := []string{}
-			for _, b := range chain {
-				finalChain = append(finalChain, b)
-				if b == key {
+				if file.Key == key {
 					break
 				}
 			}
-			chain = finalChain
-
+			if len(chain) == 0 || chain[len(chain)-1] != key {
+				log.Fatalf("incomplete or missing chain for %s", key)
+			}
 			log.Printf("Found backup chain of %d files to restore", len(chain))
-			engine := backup.NewEngine(os.TempDir())
+			dir, err := os.MkdirTemp("", "restore-")
+			if err != nil {
+				log.Fatal(err)
+			}
+			defer os.RemoveAll(dir)
+			engine := backup.NewEngine(dir)
 
 			for i, chainKey := range chain {
 				log.Printf("[%d/%d] Restoring %s...", i+1, len(chain), chainKey)
-				tempPath := filepath.Join(os.TempDir(), filepath.Base(chainKey))
+				tempPath := filepath.Join(dir, filepath.Base(chainKey))
 				if err := s3Client.DownloadFile(ctx, chainKey, tempPath); err != nil {
 					log.Fatalf("failed to download %s: %v", chainKey, err)
 				}
@@ -180,19 +169,6 @@ func restoreCmd() *cobra.Command {
 	}
 }
 
-func getBackupNameAndTimestamp(key string) (name, timestamp string) {
-	base := filepath.Base(key)
-	parts := strings.Split(base, "_")
-	if len(parts) < 2 {
-		return "", ""
-	}
-	name = parts[0]
-	rest := parts[1]
-	tsParts := strings.Split(rest, ".")
-	timestamp = tsParts[0]
-	return
-}
-
 func buildNotification(errs []error) (subject, msg string) {
 	if len(errs) == 0 {
 		return "Backup Completed Successfully", "✅ Backup completed successfully"
@@ -206,7 +182,14 @@ func buildNotification(errs []error) (subject, msg string) {
 
 func executeBackup(cfg *config.Config, forceFull bool) error {
 	ctx := context.Background()
-	engine := backup.NewEngine(os.TempDir())
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return fmt.Errorf("locate snapshot directory: %w", err)
+	}
+	state := filepath.Join(cache, "backup-service")
+	if err = os.MkdirAll(state, 0o700); err != nil {
+		return fmt.Errorf("snapshot directory: %w", err)
+	}
 	s3Client, err := s3.NewClient(ctx, cfg.S3.Bucket, cfg.S3.Region, cfg.S3.Endpoint, cfg.S3.AccessKeyID, cfg.S3.SecretAccessKey, cfg.S3.Prefix)
 	if err != nil {
 		return fmt.Errorf("failed to create S3 client: %w", err)
@@ -214,7 +197,7 @@ func executeBackup(cfg *config.Config, forceFull bool) error {
 
 	existingBackups, err := s3Client.ListBackups(ctx)
 	if err != nil {
-		log.Printf("Warning: failed to list existing backups, will assume no full backup exists: %v", err)
+		return fmt.Errorf("list existing backups: %w", err)
 	}
 
 	retentionManager := retention.NewManager(s3Client, cfg.Retention.Daily, cfg.Retention.Monthly)
@@ -223,57 +206,15 @@ func executeBackup(cfg *config.Config, forceFull bool) error {
 
 	var errs []error
 	for _, b := range cfg.Backups {
-		isFull := forceFull
-		if !isFull {
-			currentMonth := time.Now().Format("200601")
-			foundFullThisMonth := false
-			for _, key := range existingBackups {
-				if strings.Contains(key, "/"+b.Name+"_") && strings.Contains(key, ".full.") && strings.Contains(key, "_"+currentMonth) {
-					foundFullThisMonth = true
-					break
-				}
-			}
-			if !foundFullThisMonth {
-				log.Printf("No full backup found for %s in %s, forcing full backup", b.Name, currentMonth)
-				isFull = true
-			}
-		}
-
-		log.Printf("Backing up %s (%s)...", b.Name, map[bool]string{true: "FULL", false: "INCREMENTAL"}[isFull])
-		snapshotFile := filepath.Join(os.TempDir(), fmt.Sprintf("%s.snar", b.Name))
-		archivePath, backupType, err := engine.CreateArchive(b.Name, b.Folders, b.Exclude, snapshotFile, isFull)
+		files := retention.Archives(existingBackups, cfg.S3.Prefix, b.Name)
+		uploaded, err := backupSet(ctx, cfg, s3Client, b, state, files, forceFull)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("backup %s failed: %w", b.Name, err))
 			continue
 		}
-
-		uploadPath := archivePath
-		if cfg.Encryption.Enabled {
-			log.Printf("Encrypting %s...", archivePath)
-			encryptedPath, err := engine.Encrypt(archivePath, cfg.Encryption.Passphrase)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("encryption of %s failed: %w", b.Name, err))
-				_ = os.Remove(archivePath)
-				continue
-			}
-			_ = os.Remove(archivePath)
-			uploadPath = encryptedPath
+		if err := retentionManager.Rotate(ctx, cfg.S3.Prefix, b.Name, uploaded, cfg.Retention.Enabled); err != nil {
+			errs = append(errs, fmt.Errorf("retention %s failed: %w", b.Name, err))
 		}
-
-		log.Printf("Uploading %s to S3...", uploadPath)
-		if err := s3Client.UploadFile(ctx, uploadPath); err != nil {
-			errs = append(errs, fmt.Errorf("upload %s failed: %w", b.Name, err))
-			_ = os.Remove(uploadPath)
-			continue
-		}
-
-		_ = os.Remove(uploadPath)
-		log.Printf("Backup %s (%s) completed", b.Name, backupType)
-	}
-
-	log.Println("Running retention rotation...")
-	if err := retentionManager.Rotate(ctx); err != nil {
-		errs = append(errs, fmt.Errorf("retention failed: %w", err))
 	}
 
 	// Send notifications
@@ -294,4 +235,63 @@ func executeBackup(cfg *config.Config, forceFull bool) error {
 	}
 
 	return nil
+}
+
+// Only reuse a snapshot paired with the latest successful object in S3.
+func backupSet(ctx context.Context, cfg *config.Config, client *s3.Client, set config.BackupSet, state string, files []retention.Archive, full bool) (string, error) {
+	dir, err := os.MkdirTemp(state, "work-")
+	if err != nil {
+		return "", fmt.Errorf("workspace: %w", err)
+	}
+	defer os.RemoveAll(dir)
+	engine := backup.NewEngine(dir)
+	snapshot := filepath.Join(dir, "next.snar")
+	var previous string
+	if len(files) > 0 {
+		previous = filepath.Join(state, filepath.Base(files[len(files)-1].Key)+".snar")
+	}
+	month := time.Now().Format("200601")
+	hasFull := false
+	for _, file := range files {
+		if file.Full && file.Timestamp[:6] == month {
+			hasFull = true
+		}
+	}
+	full = full || !hasFull
+	if !full {
+		data, readErr := os.ReadFile(previous) // #nosec G304
+		if readErr != nil || len(data) == 0 {
+			full = true
+		} else if err = os.WriteFile(snapshot, data, 0o600); err != nil { // #nosec G703 -- fixed name in our private workspace
+			return "", fmt.Errorf("stage snapshot: %w", err)
+		}
+	}
+	log.Printf("Backing up %s (full=%t)", set.Name, full)
+	archive, err := engine.CreateArchive(set, snapshot, full)
+	if err != nil {
+		return "", fmt.Errorf("archive: %w", err)
+	}
+	if cfg.Encryption.Enabled {
+		archive, err = engine.Encrypt(archive, cfg.Encryption.Passphrase)
+		if err != nil {
+			return "", fmt.Errorf("encrypt: %w", err)
+		}
+	}
+	info, err := os.Stat(archive)
+	if err != nil {
+		return "", fmt.Errorf("archive size: %w", err)
+	}
+	if err := client.UploadFile(ctx, archive); err != nil {
+		return "", fmt.Errorf("upload: %w", err)
+	}
+	name := filepath.Base(archive)
+	next := filepath.Join(state, name+".snar")
+	if err := os.Rename(snapshot, next); err != nil {
+		return "", fmt.Errorf("save snapshot: %w", err)
+	}
+	if previous != "" && previous != next {
+		_ = os.Remove(previous)
+	}
+	log.Printf("Uploaded %s (%d bytes)", name, info.Size())
+	return name, nil
 }

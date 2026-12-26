@@ -9,6 +9,14 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// BackupSet describes one independent backup chain.
+type BackupSet struct {
+	Name    string   `yaml:"name"`
+	Folders []string `yaml:"folders"`
+	Exclude []string `yaml:"exclude"`
+	SQLite  []string `yaml:"sqlite"`
+}
+
 // Config represents the application configuration.
 type Config struct {
 	S3 struct {
@@ -19,18 +27,15 @@ type Config struct {
 		SecretAccessKey string `yaml:"secret_access_key"`
 		Prefix          string `yaml:"prefix"`
 	} `yaml:"s3"`
-	Backups []struct {
-		Name    string   `yaml:"name"`
-		Folders []string `yaml:"folders"`
-		Exclude []string `yaml:"exclude"`
-	} `yaml:"backups"`
+	Backups    []BackupSet `yaml:"backups"`
 	Encryption struct {
 		Passphrase string `yaml:"passphrase"`
 		Enabled    bool   `yaml:"enabled"`
 	} `yaml:"encryption"`
 	Retention struct {
-		Daily   int `yaml:"daily"`
-		Monthly int `yaml:"monthly"`
+		Enabled bool `yaml:"enabled"`
+		Daily   int  `yaml:"daily"`
+		Monthly int  `yaml:"monthly"`
 	} `yaml:"retention"`
 	Telegram struct {
 		BotToken string `yaml:"bot_token"`
@@ -69,7 +74,7 @@ func LoadConfig(path string) (*Config, error) {
 		cfg.Retention.Monthly = 1
 	}
 	if cfg.Schedule == "" {
-		cfg.Schedule = "0 0 * * *" // Daily at midnight
+		cfg.Schedule = "0 1 * * *" // Daily at 01:00 UTC
 	}
 
 	return &cfg, nil

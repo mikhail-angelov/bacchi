@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"time"
+
+	"github.com/mikhail-angelov/backup-service/internal/config"
 )
 
 // Engine handles the creation and management of backup archives.
@@ -19,39 +21,63 @@ func NewEngine(tempDir string) *Engine {
 	return &Engine{TempDir: tempDir}
 }
 
-// CreateArchive creates a tar.gz archive of the specified folders, supporting full and incremental backups with GNU tar.
-// If isFull is true, it ignores/resets the snapshotFile to force a full backup.
-func (e *Engine) CreateArchive(name string, folders, exclude []string, snapshotFile string, isFull bool) (archivePath, backupType string, err error) {
-	timestamp := time.Now().Format("20060102150405")
-	backupType = "inc"
-	if isFull {
-		backupType = "full"
-		if snapshotFile != "" {
-			_ = os.Remove(snapshotFile)
-		}
+// CreateArchive works in a private directory with a disposable copy of the tar state.
+func (e *Engine) CreateArchive(set config.BackupSet, snapshot string, full bool) (string, error) {
+	kind := "inc"
+	if full {
+		kind = "full"
 	}
-
-	archiveName := fmt.Sprintf("%s_%s.%s.tar.gz", name, timestamp, backupType)
-	archivePath = filepath.Join(e.TempDir, archiveName)
-
-	args := []string{"-czf", archivePath}
-
-	if snapshotFile != "" {
-		args = append(args, "--listed-incremental", snapshotFile)
-	}
-
-	for _, pattern := range exclude {
+	name := fmt.Sprintf("%s_%s.%s.tar.gz", set.Name, time.Now().Format("20060102150405"), kind)
+	archive := filepath.Join(e.TempDir, name)
+	args := []string{"-czf", archive, "--listed-incremental", snapshot}
+	for _, pattern := range set.Exclude {
 		args = append(args, "--exclude", pattern)
 	}
-
-	args = append(args, folders...)
-
-	cmd := exec.Command("tar", args...) // #nosec G204
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return "", "", fmt.Errorf("tar failed: %w, output: %s", err, string(output))
+	// Absolute exclusions apply to live files only. Staged copies use relative paths.
+	for _, db := range set.SQLite {
+		if err := e.snapshotSQLite(db); err != nil {
+			return "", fmt.Errorf("snapshot %s: %w", db, err)
+		}
+		args = append(args, "--exclude", db, "--exclude", db+"-wal", "--exclude", db+"-shm", "--exclude", db+"-journal")
 	}
+	for _, folder := range set.Folders {
+		abs, err := filepath.Abs(folder)
+		if err != nil {
+			return "", fmt.Errorf("resolve folder: %w", err)
+		}
+		args = append(args, abs)
+	}
+	for _, db := range set.SQLite {
+		args = append(args, db[1:])
+	}
+	cmd := exec.Command("tar", args...) // #nosec G204
+	cmd.Dir = e.TempDir
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("tar failed: %w, output: %s", err, output)
+	}
+	return archive, nil
+}
 
-	return archivePath, backupType, nil
+func (e *Engine) snapshotSQLite(db string) error {
+	if !filepath.IsAbs(db) || filepath.Clean(db) != db {
+		return fmt.Errorf("expected a clean absolute path")
+	}
+	info, err := os.Stat(db)
+	if err != nil {
+		return fmt.Errorf("stat: %w", err)
+	}
+	dest := filepath.Join(e.TempDir, db)
+	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+		return fmt.Errorf("create directory: %w", err)
+	}
+	cmd := exec.Command("sqlite3", "-batch", "-bail", "-readonly", db, ".timeout 10000", fmt.Sprintf(".backup %q", dest)) // #nosec G204
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("sqlite3: %w, output: %s", err, output)
+	}
+	if err := os.Chmod(dest, info.Mode().Perm()); err != nil { // #nosec G302
+		return fmt.Errorf("preserve permissions: %w", err)
+	}
+	return nil
 }
 
 // Encrypt encrypts a file using GPG symmetric encryption with a passphrase.

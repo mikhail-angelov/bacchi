@@ -7,7 +7,7 @@ A robust, production-ready backup service written in Go. It performs smart full/
 - **Smart Full/Incremental Strategy**: Automatically identifies if a full backup is needed (e.g., at the start of each month) or creates an incremental slice using GNU `tar` snapshots.
 - **Automatic Chained Restore**: The tool automatically reconstructs the full state by identifying and applying the base full backup and all subsequent incremental slices in order.
 - **S3 Integration**: Works with AWS S3, MinIO, and other S3-compatible providers.
-- **Rotation Policy**: Keeps 10 daily and 1 monthly backup automatically.
+- **Rotation Policy**: Keeps the latest restore point for each of 10 backup days per set, their complete chains, and one full backup from a prior month.
 - **GPG Encryption**: 🔐 Symmetric encryption with a passphrase for secure storage.
 - **Telegram Notifications**: 🤖 Get status alerts directly in your Telegram chat (success/failure details).
 - **Email Notifications**: 📧 Send backup results via SMTP with STARTTLS support (port 587).
@@ -17,9 +17,18 @@ A robust, production-ready backup service written in Go. It performs smart full/
 ## Prerequisites
 
 - **Go**: 1.25 or higher
+- **sqlite3 CLI** for sets with live SQLite databases
 - **GNU tar**: Required for incremental backup support
 - **GPG**: Required for encryption
 - **S3 Bucket**: A bucket where backups will be stored
+
+## How backups run
+
+Install the daily job from `configs/crontab.example` once. Cron runs it at 01:00 server time (04:00 Moscow time on a UTC host). The service starts a new full backup each month and whenever the latest archive has no matching local tar snapshot. Run as the same user each day. Snapshot files live in the user cache under `backup-service/` and advance only after S3 confirms the upload.
+
+List live SQLite databases by absolute path in `sqlite`. The service uses SQLite's online backup API for each file and archives the snapshots at their original paths. Allow disk space for the snapshots and both the compressed and encrypted archive. Each database is consistent individually.
+
+Rotation runs separately after each successful upload. With `retention.enabled: false`, the log reports how many objects would expire. Enable deletion only after checking a restore. The daily count covers distinct successful days. Monthly retention keeps the latest full archive in each of the configured number of preceding months with full backups. Required incremental chains can increase the object count.
 
 ## Configuration
 
@@ -37,6 +46,12 @@ backups:
   - name: "web-app"
     folders: ["/var/www/html"]
     exclude: ["node_modules"]
+    sqlite: ["/var/www/html/app.db"]
+
+retention:
+  enabled: false
+  daily: 10
+  monthly: 1
 
 encryption:
   enabled: true
